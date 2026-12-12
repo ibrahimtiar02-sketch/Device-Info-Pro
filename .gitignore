@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native generated folders (regenerated via expo prebuild)
+/android
+/ios
+
+# Build artifacts & binaries
+*.apk
+*.aab
+*.ipa
+*.keystore
+*.jks
+google-services.json
+
+# Logs & OS
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.DS_Store
+Thumbs.db
+
+# Environment & secrets
+.env
+.env*.local
+*.pem
+*.p8
+*.p12
+
+# Coverage & test output
+coverage/
+.jest/
