@@ -24,9 +24,6 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Dependencies
         run: |
           if [ -f package-lock.json ]; then
@@ -44,11 +41,7 @@ jobs:
 
       - name: Verify Produced APK
         run: |
-          if ls android/app/build/outputs/apk/release/*.apk 1> /dev/null 2>&1; then
-            echo "APK found."
-          else
-            echo "No release APK found!" && exit 1
-          fi
+          ls android/app/build/outputs/apk/release/*.apk || (echo "No release APK found!" && exit 1)
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
