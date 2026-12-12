@@ -10,24 +10,22 @@ jobs:
   unzip:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v4
 
-      - name: Unzip project into the repository
+      - name: Extract zip into repo root
         run: |
-          zip=$(ls *.zip 2>/dev/null | sort -V | tail -n1 || true)
-          if [ -z "$zip" ]; then echo "::error::No .zip file found in the repository root"; exit 1; fi
-          echo "Unpacking $zip"
-          rm -rf /tmp/unpacked && mkdir /tmp/unpacked
-          unzip -q "$zip" -d /tmp/unpacked
-          src=$(find /tmp/unpacked -maxdepth 2 -name package.json -printf '%h\n' | head -n1)
-          if [ -z "$src" ]; then echo "::error::No package.json found inside $zip"; exit 1; fi
-          rsync -a --exclude='.git' --exclude='node_modules' "$src"/ ./
-          rm -f "$zip"
+          ZIP=$(ls *.zip | head -n 1)
+          echo "Extracting: $ZIP"
+          unzip -q "$ZIP" -d /tmp/extracted
+          SRC=$(dirname "$(find /tmp/extracted -name package.json -not -path '*/node_modules/*' -print -quit)")
+          echo "Project root inside zip: $SRC"
+          rsync -a --exclude='.git' --exclude='.github' "$SRC"/ ./
+          git rm -q "$ZIP"
 
-      - name: Commit the unpacked files
+      - name: Commit and push
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet && echo "Nothing to commit" || git commit -m "chore: unzip project"
+          git commit -m "chore: extract project from zip"
           git push
