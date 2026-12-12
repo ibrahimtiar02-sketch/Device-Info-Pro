@@ -1,0 +1,60 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build-apk:
+    name: Build Standalone Android APK (Testing Only)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Run Expo Prebuild
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Build Standalone APK (Debug-Signed for Testing Only)
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Verify Produced APK Signing Status
+        run: |
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            echo "Found app-release.apk (Expo default debug-signed release APK for testing only — NOT Play Store release-signed)."
+          elif [ -f android/app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            echo "Found app-release-unsigned.apk (Unsigned APK — requires signing before installation)."
+          else
+            echo "No release APK found!" && exit 1
+          fi
+
+      - name: Upload APK Artifact (Testing Only — Not Release-Signed)
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeviceInfoPro-Testing-APK
+          path: android/app/build/outputs/apk/release/*.apk
+          retention-days: 30
