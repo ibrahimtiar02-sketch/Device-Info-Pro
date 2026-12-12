@@ -42,17 +42,15 @@ jobs:
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon
 
-      - name: Verify Produced APK Signing Status
+      - name: Verify Produced APK
         run: |
-          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
-            echo "Found app-release.apk (Expo default debug-signed release APK for testing only — NOT Play Store release-signed)."
-          elif [ -f android/app/build/outputs/apk/release/app-release-unsigned.apk ]; then
-            echo "Found app-release-unsigned.apk (Unsigned APK — requires signing before installation)."
+          if ls android/app/build/outputs/apk/release/*.apk 1> /dev/null 2>&1; then
+            echo "APK found."
           else
             echo "No release APK found!" && exit 1
           fi
 
-      - name: Upload APK Artifact (Testing Only — Not Release-Signed)
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: DeviceInfoPro-Testing-APK
