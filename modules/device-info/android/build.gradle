@@ -11,16 +11,12 @@ useExpoPublishing()
 
 android {
   namespace "com.deviceinfopro.module"
-
-  compileSdk rootProject.ext.has("compileSdkVersion") ? rootProject.ext.compileSdkVersion : 36
-
   defaultConfig {
     minSdkVersion 26
     versionCode 1
     versionName "1.0.0"
   }
-
-  lint {
+  lintOptions {
     abortOnError false
   }
 }

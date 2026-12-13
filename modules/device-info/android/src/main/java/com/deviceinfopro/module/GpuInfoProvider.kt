@@ -12,7 +12,18 @@ import android.os.Build
 
 object GpuInfoProvider {
 
+  @Volatile
+  private var cachedInfo: Map<String, Any?>? = null
+
+  /** GPU data is static for the process lifetime, so the costly EGL probe runs only once. */
   fun getGpuInfo(context: Context): Map<String, Any?> {
+    cachedInfo?.let { return it }
+    return synchronized(this) {
+      cachedInfo ?: queryGpuInfo(context).also { cachedInfo = it }
+    }
+  }
+
+  private fun queryGpuInfo(context: Context): Map<String, Any?> {
     val pm = context.packageManager
     val vulkanSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
       pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION) ||

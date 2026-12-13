@@ -35,7 +35,7 @@ export const settingsRepository = {
       try {
         const parsed = JSON.parse(row.value);
         if (row.key in merged) {
-          (merged as Record<string, unknown>)[row.key] = parsed;
+          (merged as unknown as Record<string, unknown>)[row.key] = parsed;
         }
       } catch {
         // Ignore malformed setting entry safely
