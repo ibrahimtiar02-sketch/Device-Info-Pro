@@ -1,12 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Modal,
+  ActivityIndicator,
   PermissionsAndroid,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Play, RotateCcw, Square, Zap } from 'lucide-react-native';
 import { DeviceInfoProNative } from '@modules/device-info';
 import { SectionScaffold } from '@/components/SectionScaffold';
 import {
@@ -17,43 +18,73 @@ import {
 import { useAppTheme } from '@/hooks/useAppTheme';
 import { TestResultRecord, testRepository } from '@/repositories/testRepository';
 import { formatBytes } from '@/utils/formatters';
+import { ConfirmDialog } from './interactive/ConfirmDialog';
+import { FullscreenModal } from './interactive/FullscreenModal';
+import { MultiTouchTest } from './interactive/MultiTouchTest';
+import { PatternTest } from './interactive/PatternTest';
+import { TouchGridTest } from './interactive/TouchGridTest';
+import { buildColorTestPages, buildDeadPixelPages } from './interactive/patterns';
+import { TestVerdict } from './interactive/types';
+import {
+  AUTOMATIC_TEST_IDS,
+  CATEGORY_LABELS,
+  CATEGORY_ORDER,
+  STATUS_LABELS,
+  TEST_ICONS,
+} from './testMeta';
 
-const COLOR_SEQUENCE = ['#EF4444', '#10B981', '#3B82F6', '#FFFFFF', '#000000'];
+interface Outcome {
+  status: DiagnosticStatus;
+  durationMs: number;
+  summary: string;
+}
+
+type PermissionName = Parameters<typeof PermissionsAndroid.request>[0];
+
+const ACTUATOR_IDS = new Set(['speaker', 'flashlight', 'vibration']);
+const FULLSCREEN_IDS = new Set(['screen_color', 'dead_pixel', 'touch', 'multi_touch']);
 
 export function TestsScreen() {
-  const { theme, dict, language } = useAppTheme();
-  const [latestResults, setLatestResults] = useState<Record<string, TestResultRecord>>({});
-  const [runningId, setRunningId] = useState<string | null>(null);
-  const [interactiveTest, setInteractiveTest] = useState<DiagnosticTestDefinition | null>(null);
-  const [colorIdx, setColorIdx] = useState(0);
-  const [touchedCells, setTouchedCells] = useState<Set<number>>(new Set());
-  const [maxPointers, setMaxPointers] = useState(0);
+  const { theme, language } = useAppTheme();
+  const ar = language === 'ar';
 
-  const loadResults = async () => {
+  const [latest, setLatest] = useState<Record<string, TestResultRecord>>({});
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [active, setActive] = useState<DiagnosticTestDefinition | null>(null);
+  const [runAll, setRunAll] = useState({ running: false, done: 0, total: 0 });
+  const startedAtRef = useRef(0);
+  const stopAllRef = useRef(false);
+
+  const loadResults = useCallback(async () => {
     await testRepository.ensureSeeded();
-    const map = await testRepository.getLatestByTest();
-    setLatestResults(map);
-  };
+    setLatest(await testRepository.getLatestByTest());
+  }, []);
 
   useEffect(() => {
     void loadResults();
     return () => {
-      DeviceInfoProNative.stopSensorStream();
+      try {
+        DeviceInfoProNative.stopSensorStream();
+      } catch {
+        // module not ready
+      }
     };
-  }, []);
+  }, [loadResults]);
 
-  const recordOutcome = async (
-    testId: string,
-    status: DiagnosticStatus,
-    durationMs: number,
-    summary: string
-  ) => {
-    await testRepository.saveResult({ testId, status, durationMs, resultSummary: summary });
-    await loadResults();
-    setRunningId(null);
-    setInteractiveTest(null);
-  };
+  const save = useCallback(
+    async (testId: string, outcome: Outcome) => {
+      await testRepository.saveResult({
+        testId,
+        status: outcome.status,
+        durationMs: outcome.durationMs,
+        resultSummary: outcome.summary,
+      });
+      await loadResults();
+    },
+    [loadResults]
+  );
 
+  // ---------------------------------------------------------------- sensors
   const sampleSensorOnce = (sensorType: number, timeoutMs = 2000): Promise<number[] | null> => {
     return new Promise((resolve) => {
       let resolved = false;
@@ -82,220 +113,254 @@ export function TestsScreen() {
     });
   };
 
-  const handleStartTest = async (test: DiagnosticTestDefinition) => {
-    setRunningId(test.id);
+  // -------------------------------------------------- automatic (no UI) tests
+  const runAutomatic = async (test: DiagnosticTestDefinition): Promise<Outcome> => {
     const start = Date.now();
+    const elapsed = () => Date.now() - start;
+    const out = (status: DiagnosticStatus, summary: string, durationMs = elapsed()): Outcome => ({
+      status,
+      summary,
+      durationMs,
+    });
 
-    if (test.requiresPermission) {
-      const granted = await PermissionsAndroid.request(
-        test.requiresPermission as keyof typeof PermissionsAndroid.PERMISSIONS
-      );
-      if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
-        await recordOutcome(test.id, 'RequiresPermission', Date.now() - start, 'Permission denied by user');
-        return;
+    try {
+      if (test.requiresPermission) {
+        const granted = await PermissionsAndroid.request(test.requiresPermission as PermissionName);
+        if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+          return out('RequiresPermission', ar ? 'رُفضت الصلاحية' : 'Permission denied by user');
+        }
       }
-    }
 
-    switch (test.id) {
-      case 'screen_color':
-      case 'dead_pixel':
-        setColorIdx(0);
-        setInteractiveTest(test);
-        return;
-      case 'touch':
-        setTouchedCells(new Set());
-        setInteractiveTest(test);
-        return;
-      case 'multi_touch':
-        setMaxPointers(0);
-        setInteractiveTest(test);
-        return;
-      case 'speaker': {
-        const res = await DeviceInfoProNative.playSpeakerTestTone();
-        if (!res.played) {
-          await recordOutcome(test.id, 'Failed', Date.now() - start, res.error ?? 'AudioTrack failed');
-        } else {
-          setInteractiveTest(test);
+      switch (test.id) {
+        case 'proximity': {
+          const vals = await sampleSensorOnce(8, 2500);
+          return vals
+            ? out('Passed', `${ar ? 'القراءة' : 'Reading'}: ${vals[0]?.toFixed(2)} cm`)
+            : out('NotAvailable', ar ? 'مستشعر التقارب غير متوفر' : 'Proximity sensor unavailable');
         }
-        return;
-      }
-      case 'flashlight': {
-        const onRes = await DeviceInfoProNative.setFlashlight(true);
-        if (!onRes.supported) {
-          await recordOutcome(test.id, 'NotAvailable', Date.now() - start, onRes.error ?? 'No flash');
-        } else {
-          setTimeout(() => {
-            void DeviceInfoProNative.setFlashlight(false);
-          }, 700);
-          setInteractiveTest(test);
+        case 'accelerometer': {
+          const vals = await sampleSensorOnce(1, 2000);
+          return vals
+            ? out(
+                'Passed',
+                `X:${vals[0]?.toFixed(2)} Y:${vals[1]?.toFixed(2)} Z:${vals[2]?.toFixed(2)}`
+              )
+            : out('NotAvailable', ar ? 'المستشعر غير موجود' : 'Sensor missing');
         }
-        return;
-      }
-      case 'vibration': {
-        const vib = await DeviceInfoProNative.triggerVibration();
-        if (!vib.supported) {
-          await recordOutcome(test.id, 'NotAvailable', Date.now() - start, vib.reason ?? 'No vibrator');
-        } else {
-          setInteractiveTest(test);
+        case 'gyroscope': {
+          const vals = await sampleSensorOnce(4, 2000);
+          return vals
+            ? out(
+                'Passed',
+                `X:${vals[0]?.toFixed(3)} Y:${vals[1]?.toFixed(3)} Z:${vals[2]?.toFixed(3)}`
+              )
+            : out('NotAvailable', ar ? 'الجيروسكوب غير موجود' : 'Gyroscope not present');
         }
-        return;
-      }
-      case 'proximity': {
-        const vals = await sampleSensorOnce(8, 2500);
-        if (vals === null) {
-          await recordOutcome(test.id, 'NotAvailable', Date.now() - start, 'Proximity sensor unavailable');
-        } else {
-          await recordOutcome(test.id, 'Passed', Date.now() - start, `Reading: ${vals[0]?.toFixed(2)} cm`);
+        case 'compass': {
+          const vals = await sampleSensorOnce(2, 2000);
+          return vals
+            ? out('Passed', `${vals.map((v) => v.toFixed(1)).join(', ')} µT`)
+            : out('NotAvailable', ar ? 'البوصلة غير موجودة' : 'Compass sensor missing');
         }
-        return;
-      }
-      case 'accelerometer': {
-        const vals = await sampleSensorOnce(1, 2000);
-        await recordOutcome(
-          test.id,
-          vals ? 'Passed' : 'NotAvailable',
-          Date.now() - start,
-          vals ? `X:${vals[0]?.toFixed(2)} Y:${vals[1]?.toFixed(2)} Z:${vals[2]?.toFixed(2)}` : 'Sensor missing'
-        );
-        return;
-      }
-      case 'gyroscope': {
-        const vals = await sampleSensorOnce(4, 2000);
-        await recordOutcome(
-          test.id,
-          vals ? 'Passed' : 'NotAvailable',
-          Date.now() - start,
-          vals ? `X:${vals[0]?.toFixed(3)} Y:${vals[1]?.toFixed(3)} Z:${vals[2]?.toFixed(3)}` : 'Gyroscope not present'
-        );
-        return;
-      }
-      case 'compass': {
-        const vals = await sampleSensorOnce(2, 2000);
-        await recordOutcome(
-          test.id,
-          vals ? 'Passed' : 'NotAvailable',
-          Date.now() - start,
-          vals ? `Mag: ${vals.map((v) => v.toFixed(1)).join(', ')} µT` : 'Compass sensor missing'
-        );
-        return;
-      }
-      case 'microphone': {
-        const mic = await DeviceInfoProNative.sampleMicrophoneLevel();
-        if (!mic.permissionGranted) {
-          await recordOutcome(test.id, 'RequiresPermission', Date.now() - start, 'Mic permission denied');
-        } else if (!mic.supported) {
-          await recordOutcome(test.id, 'Failed', Date.now() - start, mic.error ?? 'Mic error');
-        } else {
-          await recordOutcome(
-            test.id,
+        case 'microphone': {
+          const mic = await DeviceInfoProNative.sampleMicrophoneLevel();
+          if (!mic.permissionGranted) {
+            return out('RequiresPermission', ar ? 'رُفضت صلاحية الميكروفون' : 'Mic permission denied');
+          }
+          if (!mic.supported) {
+            return out('Failed', mic.error ?? (ar ? 'خطأ في الميكروفون' : 'Mic error'));
+          }
+          return out('Passed', `Peak: ${mic.peakDbfs?.toFixed(1)} dBFS`);
+        }
+        case 'camera': {
+          const cam = await DeviceInfoProNative.testCameraSession();
+          if (!cam.permissionGranted) {
+            return out('RequiresPermission', ar ? 'رُفضت صلاحية الكاميرا' : 'Camera permission denied');
+          }
+          return cam.opened
+            ? out('Passed', `${ar ? 'فُتحت وأُغلقت الكاميرا' : 'Opened & closed camera'} ${cam.cameraId}`)
+            : out('Failed', `${ar ? 'فشل الفتح' : 'Open failed'} (${cam.error ?? cam.errorCode})`);
+        }
+        case 'gps': {
+          const loc = await DeviceInfoProNative.getLocationInfo();
+          if (!loc.gpsHardwareAvailable) {
+            return out('NotAvailable', ar ? 'عتاد GPS غير موجود' : 'GPS hardware not present');
+          }
+          if (!loc.locationServicesEnabled) {
+            return out('Inconclusive', ar ? 'خدمات الموقع متوقفة' : 'Location services turned off');
+          }
+          return out(
             'Passed',
-            Date.now() - start,
-            `Peak: ${mic.peakDbfs?.toFixed(1)} dBFS`
-          );
-        }
-        return;
-      }
-      case 'camera': {
-        const cam = await DeviceInfoProNative.testCameraSession();
-        if (!cam.permissionGranted) {
-          await recordOutcome(test.id, 'RequiresPermission', Date.now() - start, 'Camera permission denied');
-        } else {
-          await recordOutcome(
-            test.id,
-            cam.opened ? 'Passed' : 'Failed',
-            Date.now() - start,
-            cam.opened ? `Opened & closed Camera ${cam.cameraId}` : `Open failed (${cam.error ?? cam.errorCode})`
-          );
-        }
-        return;
-      }
-      case 'gps': {
-        const loc = await DeviceInfoProNative.getLocationInfo();
-        if (!loc.gpsHardwareAvailable) {
-          await recordOutcome(test.id, 'NotAvailable', Date.now() - start, 'GPS hardware not present');
-        } else if (!loc.locationServicesEnabled) {
-          await recordOutcome(test.id, 'Inconclusive', Date.now() - start, 'Location services turned off');
-        } else {
-          await recordOutcome(
-            test.id,
-            'Passed',
-            Date.now() - start,
             loc.latitude !== null
               ? `Fix: ${loc.latitude.toFixed(4)}, ${loc.longitude?.toFixed(4)}`
-              : 'GPS provider ready (no cached fix)'
+              : ar
+                ? 'مزوّد GPS جاهز (لا يوجد موقع محفوظ)'
+                : 'GPS provider ready (no cached fix)'
           );
         }
-        return;
-      }
-      case 'wifi_internet': {
-        const t0 = Date.now();
-        try {
-          const r = await fetch('https://clients3.google.com/generate_204');
-          const lat = Date.now() - t0;
-          await recordOutcome(test.id, r.ok ? 'Passed' : 'Failed', lat, `HTTP ${r.status} in ${lat} ms`);
-        } catch {
-          await recordOutcome(test.id, 'Failed', Date.now() - t0, 'No internet reachability');
+        case 'wifi_internet': {
+          const t0 = Date.now();
+          try {
+            const r = await fetch('https://clients3.google.com/generate_204');
+            const lat = Date.now() - t0;
+            return out(r.ok ? 'Passed' : 'Failed', `HTTP ${r.status} · ${lat} ms`, lat);
+          } catch {
+            return out('Failed', ar ? 'لا يوجد اتصال بالإنترنت' : 'No internet reachability');
+          }
         }
-        return;
-      }
-      case 'bluetooth': {
-        const w = await DeviceInfoProNative.getWirelessInfo();
-        if (!w.bluetoothSupported) {
-          await recordOutcome(test.id, 'NotAvailable', Date.now() - start, 'Bluetooth not supported');
-        } else {
-          await recordOutcome(
-            test.id,
-            w.bluetoothEnabled ? 'Passed' : 'Inconclusive',
-            Date.now() - start,
-            w.bluetoothEnabled ? 'Bluetooth ON & BLE ' + (w.bleSupported ? 'Ready' : 'N/A') : 'Bluetooth disabled'
+        case 'bluetooth': {
+          const w = await DeviceInfoProNative.getWirelessInfo();
+          if (!w.bluetoothSupported) {
+            return out('NotAvailable', ar ? 'البلوتوث غير مدعوم' : 'Bluetooth not supported');
+          }
+          return w.bluetoothEnabled
+            ? out('Passed', `Bluetooth ON · BLE ${w.bleSupported ? 'Ready' : 'N/A'}`)
+            : out('Inconclusive', ar ? 'البلوتوث متوقف' : 'Bluetooth disabled');
+        }
+        case 'cpu_performance': {
+          const bench = await DeviceInfoProNative.runCpuBenchmark();
+          return out(
+            'Passed',
+            `${bench.primesFound} primes · ${bench.durationMs.toFixed(1)} ms`,
+            bench.durationMs
           );
         }
-        return;
+        case 'ram': {
+          const ram = await DeviceInfoProNative.getRamInfo();
+          return out(
+            ram.lowMemory ? 'Inconclusive' : 'Passed',
+            `${formatBytes(ram.availableBytes, 1)} ${ar ? 'متاحة' : 'available'} (${ram.usagePercentage.toFixed(1)}%)`
+          );
+        }
+        case 'storage_rw': {
+          const st = await DeviceInfoProNative.runSafeStorageBenchmark();
+          return st.status === 'Available'
+            ? out(
+                'Passed',
+                `W ${st.writeSpeedMbPerSec?.toFixed(1)} MB/s · R ${st.readSpeedMbPerSec?.toFixed(1)} MB/s`
+              )
+            : out('Failed', st.error ?? 'Failed');
+        }
+        case 'hardware_availability': {
+          const audit = await DeviceInfoProNative.runHardwareAvailabilityAudit();
+          return out('Passed', `${audit.supportedCount}/${audit.totalChecked} ${ar ? 'ميزة مدعومة' : 'features supported'}`);
+        }
+        default:
+          return out('Skipped', 'Unknown test');
       }
-      case 'cpu_performance': {
-        const bench = await DeviceInfoProNative.runCpuBenchmark();
-        await recordOutcome(
-          test.id,
-          'Passed',
-          bench.durationMs,
-          `${bench.primesFound} primes in ${bench.durationMs.toFixed(1)} ms`
-        );
-        return;
+    } catch (err) {
+      return out('Failed', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // ------------------------------------------- speaker / flashlight / vibration
+  /** Fires the hardware action. Returns a failure Outcome if it cannot run, otherwise null. */
+  const fireActuator = async (id: string): Promise<Outcome | null> => {
+    const start = Date.now();
+    const fail = (status: DiagnosticStatus, summary: string): Outcome => ({
+      status,
+      summary,
+      durationMs: Date.now() - start,
+    });
+    try {
+      if (id === 'speaker') {
+        const res = await DeviceInfoProNative.playSpeakerTestTone();
+        return res.played ? null : fail('Failed', res.error ?? 'AudioTrack failed');
       }
-      case 'ram': {
-        const ram = await DeviceInfoProNative.getRamInfo();
-        await recordOutcome(
-          test.id,
-          ram.lowMemory ? 'Inconclusive' : 'Passed',
-          Date.now() - start,
-          `${formatBytes(ram.availableBytes, 1)} available (${ram.usagePercentage.toFixed(1)}% used)`
-        );
-        return;
+      if (id === 'flashlight') {
+        const on = await DeviceInfoProNative.setFlashlight(true);
+        if (!on.supported) return fail('NotAvailable', on.error ?? 'No flash');
+        setTimeout(() => {
+          void DeviceInfoProNative.setFlashlight(false).catch(() => undefined);
+        }, 900);
+        return null;
       }
-      case 'storage_rw': {
-        const st = await DeviceInfoProNative.runSafeStorageBenchmark();
-        await recordOutcome(
-          test.id,
-          st.status === 'Available' ? 'Passed' : 'Failed',
-          Date.now() - start,
-          st.status === 'Available'
-            ? `W: ${st.writeSpeedMbPerSec?.toFixed(1)} MB/s | R: ${st.readSpeedMbPerSec?.toFixed(1)} MB/s`
-            : st.error ?? 'Failed'
-        );
-        return;
+      if (id === 'vibration') {
+        const vib = await DeviceInfoProNative.triggerVibration();
+        return vib.supported ? null : fail('NotAvailable', vib.reason ?? 'No vibrator');
       }
-      case 'hardware_availability': {
-        const audit = await DeviceInfoProNative.runHardwareAvailabilityAudit();
-        await recordOutcome(
-          test.id,
-          'Passed',
-          Date.now() - start,
-          `${audit.supportedCount}/${audit.totalChecked} features supported`
-        );
+      return null;
+    } catch (err) {
+      return fail('Failed', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // ----------------------------------------------------------------- actions
+  const startTest = async (test: DiagnosticTestDefinition) => {
+    if (busyId || runAll.running) return;
+    setBusyId(test.id);
+    startedAtRef.current = Date.now();
+
+    if (AUTOMATIC_TEST_IDS.has(test.id)) {
+      const outcome = await runAutomatic(test);
+      await save(test.id, outcome);
+      setBusyId(null);
+      return;
+    }
+
+    if (ACTUATOR_IDS.has(test.id)) {
+      const failure = await fireActuator(test.id);
+      if (failure) {
+        await save(test.id, failure);
+        setBusyId(null);
         return;
       }
     }
+    setActive(test);
   };
+
+  const closeInteractive = () => {
+    setActive(null);
+    setBusyId(null);
+  };
+
+  const completeInteractive = async (verdict: TestVerdict) => {
+    const test = active;
+    if (!test) return;
+    const duration = Date.now() - startedAtRef.current;
+    setActive(null);
+    await save(test.id, { status: verdict.status, summary: verdict.summary, durationMs: duration });
+    setBusyId(null);
+  };
+
+  const runAllAutomatic = async () => {
+    if (busyId || runAll.running) return;
+    const queue = DIAGNOSTIC_TESTS.filter((t) => AUTOMATIC_TEST_IDS.has(t.id));
+    stopAllRef.current = false;
+    setRunAll({ running: true, done: 0, total: queue.length });
+    for (let i = 0; i < queue.length; i++) {
+      if (stopAllRef.current) break;
+      const test = queue[i];
+      if (!test) continue;
+      setBusyId(test.id);
+      const outcome = await runAutomatic(test);
+      await save(test.id, outcome);
+      setRunAll({ running: true, done: i + 1, total: queue.length });
+    }
+    setBusyId(null);
+    setRunAll((s) => ({ ...s, running: false }));
+  };
+
+  // ----------------------------------------------------------------- derived
+  const summary = useMemo(() => {
+    let passed = 0;
+    let failed = 0;
+    let warn = 0;
+    let other = 0;
+    for (const t of DIAGNOSTIC_TESTS) {
+      const r = latest[t.id];
+      if (!r) continue;
+      if (r.status === 'Passed') passed++;
+      else if (r.status === 'Failed') failed++;
+      else if (r.status === 'Inconclusive' || r.status === 'RequiresPermission') warn++;
+      else other++;
+    }
+    const total = DIAGNOSTIC_TESTS.length;
+    return { passed, failed, warn, other, notRun: total - passed - failed - warn - other, total };
+  }, [latest]);
+
+  const colorPages = useMemo(() => buildColorTestPages(language), [language]);
+  const deadPixelPages = useMemo(() => buildDeadPixelPages(language), [language]);
 
   const statusColor = (status?: DiagnosticStatus) => {
     switch (status) {
@@ -311,209 +376,293 @@ export function TestsScreen() {
     }
   };
 
+  const seg = (count: number, color: string) =>
+    count > 0 ? <View key={color} style={{ flex: count, backgroundColor: color }} /> : null;
+
+  // ------------------------------------------------------------------ render
   return (
     <SectionScaffold
-      title={dict.tabs.tests}
-      subtitle="20 Real Hardware & System Diagnostic Tests"
+      title={ar ? 'مركز الفحص' : 'Diagnostic Center'}
+      subtitle={
+        ar
+          ? `${summary.total} اختباراً حقيقياً للعتاد والنظام`
+          : `${summary.total} real hardware & system diagnostics`
+      }
       state="Success"
     >
-      {DIAGNOSTIC_TESTS.map((test, index) => {
-        const last = latestResults[test.id];
-        const isRunning = runningId === test.id;
-
-        return (
-          <View
-            key={test.id}
-            style={[
-              styles.card,
-              { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder },
-            ]}
-          >
-            <View style={styles.cardHeader}>
-              <Text style={[styles.testTitle, { color: theme.colors.textPrimary }]}>
-                {`${index + 1}. ${language === 'ar' ? test.nameAr : test.nameEn}`}
-              </Text>
-              {last && (
-                <Text style={{ color: statusColor(last.status), fontWeight: '700', fontSize: 12 }}>
-                  {last.status}
-                </Text>
-              )}
-            </View>
-            <Text style={{ color: theme.colors.textSecondary, fontSize: 12 }}>
-              {language === 'ar' ? test.descriptionAr : test.descriptionEn}
+      {/* Summary card */}
+      <View
+        style={[
+          styles.summary,
+          { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder },
+        ]}
+      >
+        <View style={styles.summaryTop}>
+          <View>
+            <Text style={[styles.bigNumber, { color: theme.colors.textPrimary }]}>
+              {`${summary.passed}/${summary.total}`}
             </Text>
-            {last && (
-              <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-                {`${last.resultSummary} (${last.durationMs} ms)`}
-              </Text>
-            )}
-            <TouchableOpacity
-              disabled={isRunning}
-              onPress={() => void handleStartTest(test)}
-              style={[styles.startBtn, { backgroundColor: theme.accent, opacity: isRunning ? 0.6 : 1 }]}
-            >
-              <Text style={styles.startText}>
-                {isRunning ? 'Running...' : last ? 'Retry' : 'Start Test'}
-              </Text>
-            </TouchableOpacity>
+            <Text style={{ color: theme.colors.textSecondary, fontSize: 12 }}>
+              {ar ? 'اختبارات ناجحة' : 'tests passed'}
+            </Text>
+          </View>
+          <View style={styles.legend}>
+            <LegendItem color={theme.colors.error} label={ar ? 'فشل' : 'Failed'} value={summary.failed} />
+            <LegendItem color={theme.colors.warning} label={ar ? 'تنبيه' : 'Warning'} value={summary.warn} />
+            <LegendItem color={theme.colors.textMuted} label={ar ? 'لم يُنفّذ' : 'Not run'} value={summary.notRun + summary.other} />
+          </View>
+        </View>
+        <View style={[styles.bar, { backgroundColor: theme.colors.cardBorder }]}>
+          {seg(summary.passed, theme.colors.success)}
+          {seg(summary.warn, theme.colors.warning)}
+          {seg(summary.failed, theme.colors.error)}
+        </View>
+
+        <TouchableOpacity
+          onPress={runAll.running ? () => (stopAllRef.current = true) : () => void runAllAutomatic()}
+          disabled={!runAll.running && busyId !== null}
+          style={[
+            styles.runAllBtn,
+            {
+              backgroundColor: runAll.running ? theme.colors.error : theme.accent,
+              opacity: !runAll.running && busyId !== null ? 0.5 : 1,
+            },
+          ]}
+        >
+          {runAll.running ? <Square size={16} color="#FFFFFF" /> : <Zap size={16} color="#FFFFFF" />}
+          <Text style={styles.runAllText}>
+            {runAll.running
+              ? `${ar ? 'إيقاف' : 'Stop'} (${runAll.done}/${runAll.total})`
+              : ar
+                ? 'تشغيل كل الاختبارات التلقائية'
+                : 'Run all automatic tests'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Categories */}
+      {CATEGORY_ORDER.map((cat) => {
+        const tests = DIAGNOSTIC_TESTS.filter((t) => t.category === cat);
+        if (tests.length === 0) return null;
+        return (
+          <View key={cat} style={styles.section}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.textSecondary }]}>
+              {ar ? CATEGORY_LABELS[cat].ar : CATEGORY_LABELS[cat].en}
+            </Text>
+            {tests.map((test) => {
+              const last = latest[test.id];
+              const isBusy = busyId === test.id;
+              const Icon = TEST_ICONS[test.id] ?? Zap;
+              const color = statusColor(last?.status);
+              return (
+                <View
+                  key={test.id}
+                  style={[
+                    styles.card,
+                    { backgroundColor: theme.colors.surface, borderColor: theme.colors.cardBorder },
+                  ]}
+                >
+                  <View style={styles.cardTop}>
+                    <View style={[styles.iconBubble, { backgroundColor: theme.colors.accentSoft }]}>
+                      <Icon size={20} color={theme.accent} />
+                    </View>
+                    <View style={styles.cardText}>
+                      <Text style={[styles.testTitle, { color: theme.colors.textPrimary }]}>
+                        {ar ? test.nameAr : test.nameEn}
+                      </Text>
+                      <Text style={{ color: theme.colors.textSecondary, fontSize: 12, lineHeight: 17 }}>
+                        {ar ? test.descriptionAr : test.descriptionEn}
+                      </Text>
+                    </View>
+                  </View>
+
+                  {last && (
+                    <View style={[styles.resultBox, { backgroundColor: theme.colors.surfaceElevated }]}>
+                      <View style={styles.resultHead}>
+                        <View style={[styles.dot, { backgroundColor: color }]} />
+                        <Text style={{ color, fontWeight: '800', fontSize: 12 }}>
+                          {ar ? STATUS_LABELS[last.status].ar : STATUS_LABELS[last.status].en}
+                        </Text>
+                        <Text style={{ color: theme.colors.textMuted, fontSize: 11 }}>
+                          {`· ${last.durationMs} ms`}
+                        </Text>
+                      </View>
+                      <Text style={{ color: theme.colors.textPrimary, fontSize: 12 }}>
+                        {last.resultSummary}
+                      </Text>
+                    </View>
+                  )}
+
+                  <TouchableOpacity
+                    disabled={busyId !== null || runAll.running}
+                    onPress={() => void startTest(test)}
+                    style={[
+                      styles.runBtn,
+                      last
+                        ? { borderColor: theme.accent, borderWidth: 1 }
+                        : { backgroundColor: theme.accent },
+                      { opacity: busyId !== null && !isBusy ? 0.5 : 1 },
+                    ]}
+                  >
+                    {isBusy ? (
+                      <ActivityIndicator size="small" color={last ? theme.accent : '#FFFFFF'} />
+                    ) : last ? (
+                      <RotateCcw size={15} color={theme.accent} />
+                    ) : (
+                      <Play size={15} color="#FFFFFF" />
+                    )}
+                    <Text style={[styles.runText, { color: last ? theme.accent : '#FFFFFF' }]}>
+                      {isBusy
+                        ? ar
+                          ? 'جارٍ التنفيذ...'
+                          : 'Running...'
+                        : last
+                          ? ar
+                            ? 'إعادة الاختبار'
+                            : 'Run again'
+                          : ar
+                            ? 'ابدأ الاختبار'
+                            : 'Start test'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              );
+            })}
           </View>
         );
       })}
 
-      <Modal visible={interactiveTest !== null} animationType="fade">
-        {interactiveTest && (
-          <View
-            style={[
-              styles.modalRoot,
-              {
-                backgroundColor:
-                  interactiveTest.id === 'screen_color' || interactiveTest.id === 'dead_pixel'
-                    ? COLOR_SEQUENCE[colorIdx]
-                    : theme.colors.background,
-              },
-            ]}
-          >
-            {(interactiveTest.id === 'screen_color' || interactiveTest.id === 'dead_pixel') && (
-              <TouchableOpacity
-                style={styles.fullTap}
-                onPress={() => setColorIdx((i) => (i + 1) % COLOR_SEQUENCE.length)}
-              >
-                <View style={styles.overlayPrompt}>
-                  <Text style={styles.overlayText}>
-                    {`${interactiveTest.nameEn} — Tap to cycle (${colorIdx + 1}/${COLOR_SEQUENCE.length})`}
-                  </Text>
-                  <View style={styles.confirmRow}>
-                    <TouchableOpacity
-                      onPress={() => void recordOutcome(interactiveTest.id, 'Passed', 1500, 'Confirmed uniform visually')}
-                      style={[styles.confirmBtn, { backgroundColor: theme.colors.success }]}
-                    >
-                      <Text style={styles.startText}>Pass</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={() => void recordOutcome(interactiveTest.id, 'Failed', 1500, 'Defect reported')}
-                      style={[styles.confirmBtn, { backgroundColor: theme.colors.error }]}
-                    >
-                      <Text style={styles.startText}>Fail</Text>
-                    </TouchableOpacity>
-                  </View>
-                </View>
-              </TouchableOpacity>
-            )}
-
-            {interactiveTest.id === 'touch' && (
-              <View style={styles.touchPad}>
-                <Text style={[styles.padTitle, { color: theme.colors.textPrimary }]}>
-                  {`Touch all 12 cells (${touchedCells.size}/12)`}
-                </Text>
-                <View style={styles.grid}>
-                  {Array.from({ length: 12 }).map((_, idx) => {
-                    const hit = touchedCells.has(idx);
-                    return (
-                      <TouchableOpacity
-                        key={idx}
-                        onPress={() => {
-                          const next = new Set(touchedCells);
-                          next.add(idx);
-                          setTouchedCells(next);
-                          if (next.size === 12) {
-                            void recordOutcome('touch', 'Passed', 1200, '12/12 grid cells touched');
-                          }
-                        }}
-                        style={[
-                          styles.gridCell,
-                          {
-                            backgroundColor: hit ? theme.colors.success : theme.colors.surface,
-                            borderColor: theme.colors.cardBorder,
-                          },
-                        ]}
-                      />
-                    );
-                  })}
-                </View>
-                <TouchableOpacity
-                  onPress={() => void recordOutcome('touch', 'Skipped', 0, 'Cancelled by user')}
-                  style={[styles.confirmBtn, { backgroundColor: theme.colors.error }]}
-                >
-                  <Text style={styles.startText}>Cancel</Text>
-                </TouchableOpacity>
-              </View>
-            )}
-
-            {interactiveTest.id === 'multi_touch' && (
-              <View
-                style={styles.touchPad}
-                onTouchStart={(e) => setMaxPointers((m) => Math.max(m, e.nativeEvent.touches.length))}
-                onTouchMove={(e) => setMaxPointers((m) => Math.max(m, e.nativeEvent.touches.length))}
-              >
-                <Text style={[styles.padTitle, { color: theme.colors.textPrimary }]}>
-                  {`Max Simultaneous Fingers: ${maxPointers}`}
-                </Text>
-                <View style={styles.confirmRow}>
-                  <TouchableOpacity
-                    onPress={() =>
-                      void recordOutcome(
-                        'multi_touch',
-                        maxPointers >= 2 ? 'Passed' : 'Inconclusive',
-                        1000,
-                        `Detected ${maxPointers} simultaneous pointers`
-                      )
-                    }
-                    style={[styles.confirmBtn, { backgroundColor: theme.accent }]}
-                  >
-                    <Text style={styles.startText}>Finish</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            )}
-
-            {(interactiveTest.id === 'speaker' ||
-              interactiveTest.id === 'flashlight' ||
-              interactiveTest.id === 'vibration') && (
-              <View style={styles.touchPad}>
-                <Text style={[styles.padTitle, { color: theme.colors.textPrimary }]}>
-                  {interactiveTest.instructionsEn}
-                </Text>
-                <View style={styles.confirmRow}>
-                  <TouchableOpacity
-                    onPress={() =>
-                      void recordOutcome(interactiveTest.id, 'Passed', 800, 'Confirmed by user')
-                    }
-                    style={[styles.confirmBtn, { backgroundColor: theme.colors.success }]}
-                  >
-                    <Text style={styles.startText}>Yes (Pass)</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    onPress={() =>
-                      void recordOutcome(interactiveTest.id, 'Failed', 800, 'Not perceived by user')
-                    }
-                    style={[styles.confirmBtn, { backgroundColor: theme.colors.error }]}
-                  >
-                    <Text style={styles.startText}>No (Fail)</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            )}
-          </View>
+      {/* Full-screen interactive tests */}
+      <FullscreenModal
+        visible={active !== null && FULLSCREEN_IDS.has(active.id)}
+        onRequestClose={closeInteractive}
+        backgroundColor={active?.id === 'touch' || active?.id === 'multi_touch' ? '#0B1220' : '#000000'}
+        hideStatusBar={active?.id === 'screen_color' || active?.id === 'dead_pixel'}
+      >
+        {active?.id === 'screen_color' && (
+          <PatternTest
+            pages={colorPages}
+            language={language}
+            passSummary={ar ? 'الألوان والتدرجات سليمة' : 'Colors and gradients look correct'}
+            failSummary={ar ? 'لوحظ عيب في الألوان أو التدرجات' : 'Color/gradient defect reported'}
+            onComplete={(v) => void completeInteractive(v)}
+            onCancel={closeInteractive}
+          />
         )}
-      </Modal>
+        {active?.id === 'dead_pixel' && (
+          <PatternTest
+            pages={deadPixelPages}
+            language={language}
+            passSummary={ar ? 'لا توجد بكسلات ميتة أو عالقة' : 'No dead or stuck pixels found'}
+            failSummary={ar ? 'تم الإبلاغ عن بكسل ميت أو عالق' : 'Dead or stuck pixel reported'}
+            onComplete={(v) => void completeInteractive(v)}
+            onCancel={closeInteractive}
+          />
+        )}
+        {active?.id === 'touch' && (
+          <TouchGridTest
+            language={language}
+            onComplete={(v) => void completeInteractive(v)}
+            onCancel={closeInteractive}
+          />
+        )}
+        {active?.id === 'multi_touch' && (
+          <MultiTouchTest
+            language={language}
+            onComplete={(v) => void completeInteractive(v)}
+            onCancel={closeInteractive}
+          />
+        )}
+      </FullscreenModal>
+
+      {/* Speaker / flashlight / vibration confirmation */}
+      <ConfirmDialog
+        visible={active !== null && ACTUATOR_IDS.has(active.id)}
+        language={language}
+        title={active ? (ar ? active.nameAr : active.nameEn) : ''}
+        message={
+          active?.id === 'speaker'
+            ? ar
+              ? 'هل سمعت النغمة بوضوح؟'
+              : 'Did you clearly hear the tone?'
+            : active?.id === 'flashlight'
+              ? ar
+                ? 'هل أضاء الفلاش الخلفي؟'
+                : 'Did the rear flash light up?'
+              : ar
+                ? 'هل شعرت بالاهتزاز؟'
+                : 'Did you feel the vibration?'
+        }
+        onReplay={() => {
+          if (active) void fireActuator(active.id);
+        }}
+        onPass={() =>
+          void completeInteractive({
+            status: 'Passed',
+            summary: ar ? 'أكّد المستخدم نجاح الاختبار' : 'Confirmed by user',
+          })
+        }
+        onFail={() =>
+          void completeInteractive({
+            status: 'Failed',
+            summary: ar ? 'لم يلاحظ المستخدم النتيجة' : 'Not perceived by user',
+          })
+        }
+        onCancel={closeInteractive}
+      />
     </SectionScaffold>
   );
 }
 
+function LegendItem({ color, label, value }: { color: string; label: string; value: number }) {
+  const { theme } = useAppTheme();
+  return (
+    <View style={styles.legendItem}>
+      <View style={[styles.dot, { backgroundColor: color }]} />
+      <Text style={{ color: theme.colors.textSecondary, fontSize: 12 }}>{`${label}: ${value}`}</Text>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
-  card: { borderWidth: 1, borderRadius: 16, padding: 14, gap: 8 },
-  cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  testTitle: { fontSize: 14, fontWeight: '700', flex: 1 },
-  startBtn: { paddingVertical: 10, borderRadius: 10, alignItems: 'center' },
-  startText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
-  modalRoot: { flex: 1 },
-  fullTap: { flex: 1, justifyContent: 'flex-end', padding: 24 },
-  overlayPrompt: { backgroundColor: 'rgba(15,23,42,0.85)', borderRadius: 16, padding: 16, gap: 12 },
-  overlayText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700', textAlign: 'center' },
-  confirmRow: { flexDirection: 'row', gap: 12, justifyContent: 'center' },
-  confirmBtn: { paddingVertical: 12, paddingHorizontal: 24, borderRadius: 10 },
-  touchPad: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, gap: 20 },
-  padTitle: { fontSize: 18, fontWeight: '700', textAlign: 'center' },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', width: 260, gap: 10, justifyContent: 'center' },
-  gridCell: { width: 76, height: 76, borderRadius: 12, borderWidth: 1 },
+  summary: { borderWidth: 1, borderRadius: 20, padding: 16, gap: 12 },
+  summaryTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  bigNumber: { fontSize: 34, fontWeight: '800' },
+  legend: { gap: 4 },
+  legendItem: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  dot: { width: 8, height: 8, borderRadius: 4 },
+  bar: { flexDirection: 'row', height: 8, borderRadius: 4, overflow: 'hidden' },
+  runAllBtn: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingVertical: 12,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  runAllText: { color: '#FFFFFF', fontWeight: '800', fontSize: 14 },
+  section: { gap: 10, marginTop: 6 },
+  sectionTitle: { fontSize: 13, fontWeight: '800', letterSpacing: 0.4, marginTop: 6 },
+  card: { borderWidth: 1, borderRadius: 18, padding: 14, gap: 10 },
+  cardTop: { flexDirection: 'row', gap: 12 },
+  iconBubble: {
+    width: 42,
+    height: 42,
+    borderRadius: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  cardText: { flex: 1, gap: 3 },
+  testTitle: { fontSize: 15, fontWeight: '800' },
+  resultBox: { borderRadius: 12, padding: 10, gap: 4 },
+  resultHead: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  runBtn: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingVertical: 11,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  runText: { fontWeight: '800', fontSize: 13 },
 });

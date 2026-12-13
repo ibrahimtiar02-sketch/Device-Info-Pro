@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
@@ -19,7 +20,6 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Surface
-import android.view.WindowManager
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -307,13 +307,10 @@ object CoreHardwareProvider {
 
   @Suppress("DEPRECATION")
   fun getDisplayInfo(context: Context): Map<String, Any?> {
-    val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    // DisplayManager works with any Context (the React context is not a visual Context).
+    val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     val metrics = DisplayMetrics()
-    val display: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      context.display ?: wm.defaultDisplay
-    } else {
-      wm.defaultDisplay
-    }
+    val display: Display? = dm.getDisplay(Display.DEFAULT_DISPLAY)
 
     display?.getRealMetrics(metrics)
     val widthPx = metrics.widthPixels
