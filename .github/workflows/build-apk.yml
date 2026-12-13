@@ -1,51 +1,31 @@
-name: Build Android APK
+name: Unzip Project
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, master]
+
+permissions:
+  contents: write
 
 jobs:
-  build-apk:
-    name: Build Standalone Android APK (Testing Only)
+  unzip:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Install Dependencies
+      - name: Extract zip into repo root
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+          ZIP=$(ls *.zip | head -n 1)
+          echo "Extracting: $ZIP"
+          unzip -q "$ZIP" -d /tmp/extracted
+          SRC=$(dirname "$(find /tmp/extracted -name package.json -not -path '*/node_modules/*' -print -quit)")
+          echo "Project root inside zip: $SRC"
+          rsync -a --exclude='.git' --exclude='.github' "$SRC"/ ./
+          git rm -q "$ZIP"
 
-      - name: Run Expo Prebuild
-        run: npx expo prebuild --platform android --no-install
-
-      - name: Build Standalone APK (Debug-Signed for Testing Only)
-        working-directory: android
-        run: ./gradlew assembleRelease --no-daemon
-
-      - name: Verify Produced APK
+      - name: Commit and push
         run: |
-          ls android/app/build/outputs/apk/release/*.apk || (echo "No release APK found!" && exit 1)
-
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: DeviceInfoPro-Testing-APK
-          path: android/app/build/outputs/apk/release/*.apk
-          retention-days: 30
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: extract project from zip"
+          git push
