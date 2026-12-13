@@ -71,7 +71,7 @@ object DiagnosticRunnerProvider {
         .setAudioAttributes(
           AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_TONE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
         )
         .setAudioFormat(
